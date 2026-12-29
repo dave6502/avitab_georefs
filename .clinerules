@@ -1,0 +1,116 @@
+# Project: UK NATS eAIP Auto-Georeferencing Add-on for TeamAvitab/avitab_georefs
+
+## Core Task Specification (What the Code Must Do)
+Build a deterministic command-line Python add-on for `TeamAvitab/avitab_georefs` that takes UK NATS eAIP vector aviation chart PDFs, detects whether each chart has a georeferenceable plan-view map with latitude/longitude neatline scale ticks, and outputs valid AviTab calibration JSON files.
+
+Specifically, for each input PDF, the Python pipeline must:
+1. **Hash & Pre-process (Rotation + Text Cleanup):**
+   - Compute the SHA-256 hash of the **original unmodified input PDF** (`hashlib.sha256(original_bytes).hexdigest()`) so AviTab matches the raw NATS file on disk.
+   - Apply rotation detection and text cleanup. See `helpers/AutoGeoref2/pdf.py` for reference implementation of rotation detection — do NOT import from it. All logic must be rewritten fresh in the new pipeline structure.
+2. **Classify eligibility:** Inspect the rotated/cleaned PDF vector drawings and text to determine if it contains a plan-view map border (neatline) with latitude and longitude tick marks/scale bars. Skip non-map pages (e.g., text tables, vertical-profile-only pages) cleanly.
+3. **Extract vector neatline & ticks (`PyMuPDF`):** Locate the primary rectangular map border (`page.get_drawings()`), excluding inset boxes, vertical profile views, and legend/header tables. Find short perpendicular tick marks along the top/bottom (longitude) and left/right (latitude) edges.
+4. **Parse & match coordinates:** Associate each tick mark with its cleaned DMS/DMM coordinate text label (`page.get_text("dict")`), handling NATS conventions (e.g., `53°32'15"N`, `002°35'40"W`, `53°30.5'N`, and partial degree-less minute ticks along an edge).
+5. **Solve & validate transform (`pyproj` / `numpy` / `scipy`):** Convert extracted `(u, v)` normalized rotated-page fractions (`x/width`, `y/height`) and `(lat, lon)` pairs into projected coordinates (Web Mercator `EPSG:3857` and Lambert Conformal Conic), reject outlier label matches via RANSAC/residual checks, and enforce 99.9% precision safety gates (aspect ratio, span, max residual).
+6. **Export AviTab JSON:** Write the calibration JSON matching `avitab_georefs`'s exact schema (including the rotation field, SHA-256 hash, and 3 reference points by default, plus a CLI option to emit full/grid control points for future multi-point Lambert support).
+
+## Beginner-Friendly Guidance Mode
+- Explain architectural decisions clearly before running commands, and keep Ubuntu CLI commands copy-pasteable.
+- Work one milestone at a time. At the end of each milestone, run its verification check, summarize results, and remind the user to `git commit` and start a `+ New Task` before moving to the next milestone.
+
+## Existing Repo & User Helper Integration
+**`helpers/` is reference material only.** The files `helpers/AutoGeoref2/pdf.py` (rotation detection/normalisation) and `helpers/get_deg_min_text_rects.py` (DMS text search, dedup, prioritise) exist as design hints. All useful logic must be studied, understood, and **rewritten fresh** into the new module structure. Never `import` anything from `helpers/` in new pipeline code.
+- Conform strictly to the existing JSON schema (including rotation field), SHA-256 hash lookup, file naming conventions, and CLI patterns used in `avitab_georefs`.
+- Do NOT break any existing scripts or workflows in the repository.
+
+## Proprietary PDF Handling & 4-Tier Test Suite
+- NEVER commit or stage raw NATS PDFs or AIRAC ZIPs to git (ensure `.cache/` is in both `.gitignore` and `.clineignore`).
+- Build an idempotent test data manager (`tests/fetch_test_data.py`) that caches downloaded NATS eAIP AIRAC ZIPs into `.cache/airac/<cycle>/` and matching golden JSON releases from `TeamAvitab/avitab_georefs` into `.cache/golden/<cycle>/`.
+- Support 4 explicit test tiers in both `pytest` (via markers `-m quick`, `-m current`, `-m all_live`, `-m local`) and `scripts/evaluate.py --tier <name>`:
+  1. **Tier 1 (`quick`):** 8 pinned charts from AIRAC 2613: 6 positive controls (IAP, STAR, rotated STAR, IAP Scotland, Control Zone, SID — no section-2 ADC charts) + 2 negative controls (Neg-A: file-filter via `_CODING_TABLES_`; Neg-B: ADC section-2 chart that passes `is_georefenceable()` but has no lat/lon ticks). Runs in < 1 second.
+  2. **Tier 2 (`current`):** All ~800 eligible charts (plus negative controls) from the most recent downloadable AIRAC cycle.
+  3. **Tier 3 (`all-live`):** All charts across ALL currently downloadable AIRAC cycles on the NATS eAIP server paired with their corresponding `avitab_georefs` GitHub release metadata.
+  4. **Tier 4 (`local`):** Full 4-year local archive (~3,000 charts) loaded via `--pdfs <dir>` and `--golden <dir>` (or env vars `NATS_LOCAL_PDFS` / `NATS_LOCAL_GOLDEN`).
+
+## Hardware & Two-Stage Pipeline Architecture
+- Target machines: Ubuntu Linux (develops on both a lower-power laptop via local clone and an Intel i7-12700 12C/20T 32GB desktop via local or Remote-SSH).
+- Default parallel workers to `min(12, os.cpu_count() or 2)` with a `--workers` CLI override.
+- Generate 100% deterministic Python (`pymupdf`, `pyproj`, `numpy`, `scipy`, `shapely`). Never call an LLM at runtime.
+- Build a **two-stage pipeline** so iteration loops take ~3 seconds instead of re-parsing thousands of PDFs every time:
+  - **Stage 1 (`extract_raw`):** Parallel PyMuPDF extraction (applying rotation + text cleanup first) dumping lightweight intermediate cache files in `.cache/extracted/`.
+  - **Stage 2 (`solve_and_eval`):** Fast (~3s) deterministic solver performing DMS parsing, tick-to-label matching, RANSAC/projection fitting, safety gates, AviTab JSON export, and golden-archive scoring.
+
+## Context & Token Hygiene (CRITICAL)
+- NEVER `read_file` or `cat` raw PDFs, ZIPs, large golden JSON collections, cache files, or full benchmark logs.
+- Always inspect golden JSONs and PDF internals using short Python CLI one-liners (`python3 -c "..."`) or `jq`/`head`.
+
+## 99.9% Precision Safety Gates (Zero Silent Bad Calibrations)
+Never emit a calibration JSON unless ALL gates pass; otherwise log a structured failure status to `manifest.csv`:
+1. `SKIPPED_NO_NEATLINE` / `SKIPPED_INSUFFICIENT_TICKS`: Fewer than 2 distinct latitudes or 2 distinct longitudes on the main plan-view neatline.
+2. `REJECT_LOW_SPAN`: Extracted ticks span < 35% of the detected neatline width or height.
+3. `REJECT_HIGH_RESIDUAL`: Max control-point residual after RANSAC/least-squares fit exceeds `1.5` PDF points.
+4. `REJECT_ASPECT_RATIO`: Solved X vs. Y ground scale (`meters_per_point`) disagrees by > 2.5%.
+
+## Golden Archive Benchmarking
+- Evaluate true georeferencing accuracy against golden JSONs by comparing rotation values and implied `(u, v) <-> (lat, lon)` mappings across a 5x5 interior grid.
+## Chart Type Eligibility
+
+**Chart type eligibility for georeferencing:**
+- ✅ **Georeferenceable chart types** (have lat/lon scale ticks on their plan-view neatline): SID (section 6), STAR (section 7), IAP/IAC (section 8), Control Zone / Control Area / VRP charts (section 4), ATCSMAC (section 5), Obstacle/Terrain (section 3).
+- ❌ **Not georeferenceable in this project:** Aerodrome Charts (section 2, `_2_xx_`) — these do NOT carry lat/lon tick marks and must be skipped. `_CODING_TABLES_`, `_TEXT_`, `_VISUAL_APPROACH_PROFILE_`, `STAND_COORDINATES`, `_DE_ICING_PADS`, `_CODING_DATA_` — excluded by `is_georefenceable()`.
+
+
+## Golden JSON Schema
+
+**Golden JSON schema (confirmed from `georefs/TeamAvitabGeorefs.zip`):**
+```json
+{ "calibration": {
+    "hash": "<sha256 of raw original PDF bytes>",
+    "prerotate": 0,          // only 0 or 90 seen in UK EG region
+    "x1":0.0, "y1":0.0, "latitude1":51.9, "longitude1":0.43,
+    "x2":1.0, "y2":0.0, "latitude2":51.9, "longitude2":0.46,
+    "x3":1.0, "y3":1.0, "latitude3":51.8, "longitude3":0.46,
+    "northOffsetAngle": 0.0  // optional, present in ~34/1049 JSONs
+} }
+```
+- `x`/`y` are normalised fractions of the **post-rotation** page dimensions.
+- `prerotate` values seen in production: **0 and 90 only**.
+- JSON file naming in releases: `{ICAO}_{section}_{index:02d}.json` (truncated to 9 chars stem in `package.py`).
+
+
+## Tier-1 Pinned Chart Set
+
+**Tier-1 Pinned Chart Set — AIRAC 2613**
+All PDFs are physically present in `charts/EG_AIRAC_2613/`. Hashes are SHA-256 of the raw unmodified PDF bytes.
+
+**1 ✅ IAP, `prerotate=0`, Cardiff**
+PDF: `EGFF_8_01_IAC_ILS_DME_NDB_L_RWY_12.pdf` | JSON: `EGFF_8_01.json` (2613) | Hash: `e3e012b1120100ab9359a934a8aa6359decadfa982210c7515d3bbdb613d61db`
+
+**2 ✅ STAR, `prerotate=0`, Cardiff**
+PDF: `EGFF_7_01_RNAV5_DME_DME_or_GNSS_STAR_WEVBE_1C.pdf` | JSON: `EGFF_7_01.json` (2613) | Hash: `d2a1d13c28e7f7bed2cbb9f5af9538bf6f647b1a11347d9e564ad6e665420ad3`
+
+**3 ✅ STAR, `prerotate=90`, Heathrow (rotated)**
+PDF: `EGLL_7_06_RNAV5_DME_DME_or_GNSS_STAR_BARMI_1H_LOGAN_2H.pdf` | JSON: `EGLL_7_06.json` (2613) | Hash: `331debf6f31313b16748b70e5335f7ae709bc93db74fc56b41891e72b406750f`
+
+**4 ✅ IAP, `prerotate=0`, Inverness**
+PDF: `EGPE_8_01_IAC_ILS_DME_VOR_RWY_05_CAT_A_B.pdf` | JSON: `EGPE_8_01.json` (2613) | Hash: `30ffa2280f997419c76abaefde91089d5addef14e2b932c3ac0d33f601244cf4`
+
+**5 ✅ Control Zone, `prerotate=0`, Glasgow**
+PDF: `EGPF_4_01_CONTROL_ZONE_ENTRY_EXIT_LANES_and_VRPS.pdf` | JSON: `EGPF_4_01.json` (2612, hash unchanged in 2613) | Hash: `b2af02eee2cdd025bf68b011e513f7692b97bb7118dd5a242f624fff0a1dd4e1`
+
+**6 ✅ SID, `prerotate=0`, Glasgow**
+PDF: `EGPF_6_01_SID_NORBO_JET_AIRCRAFT_ONLY.pdf` | JSON: `EGPF_6_01.json` (2613) | Hash: `0619fad9b8d35164c06a33c3709a14ddb2b019d8123806817fc04f0ddedd7bfd`
+
+**7 ❌ Negative A — `_CODING_TABLES_` → `is_georefenceable()` = False**
+PDF: `EGBJ_8_10_IAP_CODING_TABLES_RNP_RWY_08.pdf` | JSON: none | Hash: `c3b4d67e2e826a5d95ff547663033462ad71adf2416e6ec4a99153c233ed5b6d`
+
+**8 ❌ Negative B — ADC, `is_georefenceable()` = True, no lat/lon ticks, absent from 2613 golden**
+PDF: `EGAA_2_01_AERODROME_CHART.pdf` | JSON: none | Hash: `de9574555e641b3f364bc7017077c101fc05df0b5ca53ea84ed9a787c6bddb71`
+- Track: Precision (target 99.9%+ with 0 catastrophic errors > 100m), Recall (target 98%+), rotation accuracy, and top 10 worst chart IDs + failure bucket counts.
+
+## Project Milestones (Stop, Verify & Git Commit at Each Gate)
+- **M1 (Repo Inspection & Test Data Fetcher):** `tests/fetch_test_data.py` downloads/caches latest AIRAC ZIP + `avitab_georefs` GitHub release JSONs and pins 8 Tier-1 (`quick`) charts. Gate: `pytest -m quick` collects 15 tests and runs in < 1 second.
+- **M2 (End-to-End Prototype on Tier 1):** Integrate user's rotation + text-cleanup helpers into `extract_raw` + `solve_and_eval` + AviTab JSON exporter. Gate: All 4 map charts in Tier 1 (`quick`) pass with `< 25m` grid error and matching rotation vs. golden JSONs; 1 negative-control chart cleanly skipped.
+- **M3 (Current AIRAC Benchmark - Tier 2):** Parallel extraction + `scripts/evaluate.py --tier current`. Gate: `>= 90%` recall and `<= 2` catastrophic errors (`> 100m`) across ~800 charts.
+- **M4 (Multi-Cycle & Edge Cases - Tier 3):** Handle partial DMS labels, vertical-profile box exclusion, and tricky rotated/clipped edge charts. Gate: `evaluate.py --tier all-live` hits `>= 96%` recall and `99.9%` precision (`0` catastrophic errors).
+- **M5 (4-Year Local Archive Sign-Off - Tier 4):** Tune safety gates + `manifest.csv` / `manual_review.csv` reporting. Gate: `evaluate.py --tier local` across ~3,000 charts hits `>= 98%` recall and `0` silent bad calibrations.
+- **M6 (CLI Polish & Future Multi-Point Mode):** Integrate into `avitab_georefs` CLI, add `--mode full` / `--grid NxN` Lambert export option, remove `.clinerules`/`.clineignore` before PR, and update `README.md`. Gate: Full `pytest` passes and no proprietary/local config files are staged in git.

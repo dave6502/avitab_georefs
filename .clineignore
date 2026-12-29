@@ -1,0 +1,10 @@
+**/*.pdf
+**/*.PDF
+**/*.zip
+.cache/**
+data/**
+golden/**
+cache/**
+debug_png/**
+.venv/**
+__pycache__/**
